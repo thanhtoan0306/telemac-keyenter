@@ -14,6 +14,9 @@ const WRITE_IDLE_MS = Number(process.env.WRITE_IDLE_MS) || 5000;
 const RUN_IDLE_MS = Number(process.env.RUN_IDLE_MS) || 10000;
 const SHELL_TIMEOUT_MS = Number(process.env.SHELL_TIMEOUT_MS) || 8000;
 const HANDLER_TIMEOUT_MS = Number(process.env.HANDLER_TIMEOUT_MS) || 12000;
+const SNAPTERMINAL_CHARS = Number(process.env.SNAPTERMINAL_CHARS) || 300;
+const SNAPTERMINAL_MAX_CHARS = Number(process.env.SNAPTERMINAL_MAX_CHARS) || 4000;
+const COPYALLSEND_MAX_CHARS = Number(process.env.COPYALLSEND_MAX_CHARS) || 50000;
 
 const INTERACTIVE_COMMANDS = new Set([
   'agent', 'vim', 'vi', 'nano', 'top', 'htop', 'less', 'more', 'man', 'ssh',
@@ -84,6 +87,42 @@ end tell`,
 
   // Terminal.app does not expose scrollback without System Events (extra popups).
   return '';
+}
+
+async function captureTerminalScrollback() {
+  const app = terminalApp === 'iTerm' ? 'iTerm' : 'Terminal';
+
+  if (app === 'iTerm') {
+    return captureTerminalBuffer();
+  }
+
+  const text = await runOsascript(
+    `tell application "Terminal" to activate
+delay 0.15
+tell application "System Events"
+  tell process "Terminal"
+    if (count of windows) is 0 then return ""
+    set win to front window
+    try
+      return value of attribute "AXValue" of scroll area 1 of win
+    on error
+      try
+        return value of attribute "AXValue" of text area 1 of scroll area 1 of win
+      on error
+        return ""
+      end try
+    end try
+  end tell
+end tell`,
+    { returnOutput: true }
+  );
+  return text || '';
+}
+
+function lastTerminalChars(text, maxChars) {
+  const normalized = (text || '').replace(/\r/g, '');
+  if (normalized.length <= maxChars) return normalized;
+  return normalized.slice(-maxChars);
 }
 
 function extractNewOutput(before, after, command) {
@@ -406,6 +445,37 @@ async function sendKey(keyArg) {
   await runOsascript(script);
 }
 
+function terminalAppName() {
+  return terminalApp === 'iTerm' ? 'iTerm' : 'Terminal';
+}
+
+function terminalProcessName() {
+  return terminalApp === 'iTerm' ? 'iTerm2' : 'Terminal';
+}
+
+async function copyAllTerminalViaClipboard() {
+  const app = terminalAppName();
+  const processName = terminalProcessName();
+
+  await runOsascript(`tell application "${app}" to activate
+delay 0.2
+tell application "System Events"
+  tell process "${processName}"
+    set frontmost to true
+    keystroke "a" using command down
+    delay 0.15
+    keystroke "c" using command down
+  end tell
+end tell`);
+
+  await sleep(250);
+  const { stdout } = await execAsync('pbpaste', {
+    encoding: 'utf8',
+    maxBuffer: 12 * 1024 * 1024,
+  });
+  return (stdout || '').replace(/\r/g, '');
+}
+
 async function captureSnapshot(mode = 'all') {
   const file = path.join(os.tmpdir(), `tg-snapshot-${process.pid}-${Date.now()}.png`);
   const args = ['-x', '-t', 'png'];
@@ -429,10 +499,12 @@ bot.start((ctx) => {
       '/terminal — open Terminal\n' +
       '/run <command> — open new Terminal window and run command\n' +
       '/write <command> — type into current Terminal (quick cmds capture output)\n' +
-      '/agent <prompt> — Cursor agent reply in Telegram\n' +
+      '/agent <prompt> — Cursor agent reply (+ terminal tail if visible)\n' +
       '/agent_reset — clear agent conversation\n' +
       '/snapshot — screenshot all displays\n' +
       '/snapshot main — screenshot main display only\n' +
+      '/snapterminal — last 300 chars of current Terminal window\n' +
+      '/copyallsend — select all + copy terminal, send full buffer to Telegram\n' +
       '/key <key> — press key on focused app (enter, tab, cmd+c, text)\n' +
       '/pwd — show working directory on this Mac'
   );
@@ -510,6 +582,20 @@ bot.command('agent', async (ctx) => {
       `Agent timed out after ${AGENT_TIMEOUT_MS / 1000}s`
     );
     await replyInChunks(ctx, text, '🤖 Agent:\n\n');
+
+    try {
+      const buffer = await captureTerminalScrollback();
+      const tail = lastTerminalChars(buffer, SNAPTERMINAL_CHARS);
+      if (tail.trim()) {
+        await replyInChunks(
+          ctx,
+          tail,
+          `📋 Terminal (last ${SNAPTERMINAL_CHARS} chars):\n\n`
+        );
+      }
+    } catch (scrollErr) {
+      console.warn('Agent: terminal scrollback capture failed:', scrollErr.message);
+    }
   } catch (err) {
     await ctx.reply(`❌ Agent failed: ${err.message}`);
   } finally {
@@ -542,6 +628,64 @@ bot.command('key', async (ctx) => {
     await ctx.reply(
       `❌ Key failed: ${err.message}\n` +
         'Allow node → System Events in Privacy & Security → Automation.'
+    );
+  }
+});
+
+bot.command('copyallsend', async (ctx) => {
+  await ctx.reply(`📋 Copying all ${terminalAppName()} content (⌘A ⌘C)...`);
+
+  try {
+    let text = await copyAllTerminalViaClipboard();
+    if (!text.trim()) {
+      return ctx.reply('(empty — nothing in clipboard; is Terminal open with content?)');
+    }
+
+    let truncated = false;
+    if (text.length > COPYALLSEND_MAX_CHARS) {
+      text = text.slice(0, COPYALLSEND_MAX_CHARS);
+      truncated = true;
+    }
+
+    const prefix =
+      `📋 Terminal (full copy${truncated ? `, truncated to ${COPYALLSEND_MAX_CHARS} chars` : ''}):\n\n`;
+    await replyInChunks(ctx, text, prefix);
+  } catch (err) {
+    await ctx.reply(
+      `❌ Copy failed: ${err.message}\n` +
+        'Allow node → Terminal and System Events in Privacy & Security → Automation.'
+    );
+  }
+});
+
+bot.command('snapterminal', async (ctx) => {
+  const arg = ctx.message.text.split(' ').slice(1).join(' ').trim();
+  let maxChars = SNAPTERMINAL_CHARS;
+  if (arg) {
+    const n = Number.parseInt(arg, 10);
+    if (!Number.isFinite(n) || n < 1) {
+      return ctx.reply(
+        `Usage: /snapterminal [chars]\nDefault: ${SNAPTERMINAL_CHARS} characters (max ${SNAPTERMINAL_MAX_CHARS}).`
+      );
+    }
+    maxChars = Math.min(n, SNAPTERMINAL_MAX_CHARS);
+  }
+
+  await ctx.reply(`📋 Capturing last ${maxChars} chars from ${terminalApp}...`);
+
+  try {
+    const buffer = await captureTerminalScrollback();
+    const tail = lastTerminalChars(buffer, maxChars);
+    if (!tail.trim()) {
+      return ctx.reply(
+        '(empty — open Terminal, run a command, or allow node → System Events in Automation settings)'
+      );
+    }
+    await replyInChunks(ctx, tail, `📋 Terminal (last ${maxChars} chars):\n\n`);
+  } catch (err) {
+    await ctx.reply(
+      `❌ Capture failed: ${err.message}\n` +
+        'Allow node → Terminal and System Events in Privacy & Security → Automation.'
     );
   }
 });
