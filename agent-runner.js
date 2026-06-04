@@ -15,8 +15,21 @@ function agentOptions() {
     local: {
       cwd: process.env.CURSOR_AGENT_CWD || os.homedir(),
       settingSources: [],
+      sandboxOptions: { enabled: true },
     },
   };
+}
+
+function wrapPrompt(prompt) {
+  const cwd = process.env.CURSOR_AGENT_CWD || os.homedir();
+  return (
+    '[Telegram bot — headless task]\n' +
+    `- Work only under: ${cwd}\n` +
+    '- Create or edit files with shell/file tools only.\n' +
+    '- Do NOT use osascript, AppleScript, or "open" GUI apps.\n' +
+    '- Do NOT control other applications.\n\n' +
+    `Task: ${prompt}`
+  );
 }
 
 async function getOrCreateAgent(chatId) {
@@ -46,7 +59,7 @@ async function runAgentPrompt(chatId, prompt) {
   const agent = await getOrCreateAgent(chatId);
 
   try {
-    const run = await agent.send(prompt);
+    const run = await agent.send(wrapPrompt(prompt));
     const chunks = [];
     let fullText = '';
 

@@ -1,10 +1,13 @@
 require('dotenv').config();
 const { Telegraf } = require('telegraf');
-const { exec, spawn } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const { promisify } = require('util');
+const fs = require('fs/promises');
 const os = require('os');
+const path = require('path');
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const OUTPUT_POLL_MS = Number(process.env.OUTPUT_POLL_MS) || 400;
 const WRITE_IDLE_MS = Number(process.env.WRITE_IDLE_MS) || 5000;
@@ -51,7 +54,9 @@ if (!botToken || !allowedChatId) {
   process.exit(1);
 }
 
-const bot = new Telegraf(botToken);
+const bot = new Telegraf(botToken, {
+  handlerTimeout: Number(process.env.BOT_HANDLER_TIMEOUT_MS) || 600000,
+});
 const { runAgentPrompt, resetAgentSession } = require('./agent-runner');
 
 const agentBusyChats = new Set();
@@ -77,27 +82,8 @@ end tell`,
     return text || '';
   }
 
-  const text = await runOsascript(
-    `tell application "Terminal" to activate
-delay 0.15
-tell application "System Events"
-  tell process "Terminal"
-    if (count of windows) is 0 then return ""
-    set win to front window
-    try
-      return value of attribute "AXValue" of scroll area 1 of win
-    on error
-      try
-        return value of attribute "AXValue" of text area 1 of scroll area 1 of win
-      on error
-        return ""
-      end try
-    end try
-  end tell
-end tell`,
-    { returnOutput: true }
-  );
-  return text || '';
+  // Terminal.app does not expose scrollback without System Events (extra popups).
+  return '';
 }
 
 function extractNewOutput(before, after, command) {
@@ -339,24 +325,94 @@ end tell`);
     return `Sent command to current iTerm session.`;
   }
 
-  await runOsascript(`set cmdText to "${escaped}"
-set the clipboard to cmdText
-tell application "Terminal"
+  await runOsascript(`tell application "Terminal"
   activate
   if (count of windows) is 0 then
     do script ""
-    delay 0.3
+    delay 0.2
   end if
-end tell
-tell application "System Events"
-  tell process "Terminal"
-    set frontmost to true
-    keystroke "v" using command down
-    delay 0.1
-    keystroke return
-  end tell
+  do script "${escaped}" in front window
 end tell`);
-  return `Sent command to current Terminal window.`;
+  return `Sent command to front Terminal window.`;
+}
+
+const KEY_SPECIAL = {
+  enter: 'return',
+  return: 'return',
+  tab: 'tab',
+  space: 'space',
+  escape: null,
+  esc: null,
+  delete: null,
+  backspace: null,
+  up: null,
+  down: null,
+  left: null,
+  right: null,
+};
+
+const KEY_CODE = {
+  escape: 53,
+  esc: 53,
+  delete: 51,
+  backspace: 51,
+  up: 126,
+  down: 125,
+  left: 123,
+  right: 124,
+};
+
+const KEY_MODIFIERS = {
+  cmd: 'command down',
+  command: 'command down',
+  shift: 'shift down',
+  alt: 'option down',
+  option: 'option down',
+  ctrl: 'control down',
+  control: 'control down',
+};
+
+function buildKeyScript(keyArg) {
+  const parts = keyArg.split('+').map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) throw new Error('No key specified');
+
+  const mods = [];
+  let key = parts[parts.length - 1];
+
+  for (let i = 0; i < parts.length - 1; i++) {
+    const mod = KEY_MODIFIERS[parts[i].toLowerCase()];
+    if (!mod) throw new Error(`Unknown modifier: ${parts[i]}`);
+    mods.push(mod);
+  }
+
+  const modClause = mods.length ? ` using {${mods.join(', ')}}` : '';
+  const lower = key.toLowerCase();
+
+  if (KEY_CODE[lower] !== undefined) {
+    return `tell application "System Events" to key code ${KEY_CODE[lower]}${modClause}`;
+  }
+
+  const special = KEY_SPECIAL[lower];
+  if (special) {
+    return `tell application "System Events" to keystroke ${special}${modClause}`;
+  }
+
+  const escaped = escapeAppleScript(key);
+  return `tell application "System Events" to keystroke "${escaped}"${modClause}`;
+}
+
+async function sendKey(keyArg) {
+  const script = buildKeyScript(keyArg);
+  await runOsascript(script);
+}
+
+async function captureSnapshot(mode = 'all') {
+  const file = path.join(os.tmpdir(), `tg-snapshot-${process.pid}-${Date.now()}.png`);
+  const args = ['-x', '-t', 'png'];
+  if (mode === 'main') args.push('-m');
+  args.push(file);
+  await execFileAsync('/usr/sbin/screencapture', args);
+  return file;
 }
 
 bot.use((ctx, next) => {
@@ -375,6 +431,9 @@ bot.start((ctx) => {
       '/write <command> — type into current Terminal (quick cmds capture output)\n' +
       '/agent <prompt> — Cursor agent reply in Telegram\n' +
       '/agent_reset — clear agent conversation\n' +
+      '/snapshot — screenshot all displays\n' +
+      '/snapshot main — screenshot main display only\n' +
+      '/key <key> — press key on focused app (enter, tab, cmd+c, text)\n' +
       '/pwd — show working directory on this Mac'
   );
 });
@@ -438,7 +497,11 @@ bot.command('agent', async (ctx) => {
   }
 
   agentBusyChats.add(ctx.chat.id);
-  await ctx.reply('🤖 Agent working...');
+  await ctx.reply(
+    '🤖 Agent working...\n' +
+      'If macOS asks "node would like to access data from other apps" → click Allow.\n' +
+      'One-time fix: run `npm run setup:macos` on the Mac.'
+  );
 
   try {
     const text = await withTimeout(
@@ -457,6 +520,51 @@ bot.command('agent', async (ctx) => {
 bot.command('agent_reset', async (ctx) => {
   await resetAgentSession(ctx.chat.id);
   await ctx.reply('✅ Agent session cleared. Next /agent starts fresh.');
+});
+
+bot.command('key', async (ctx) => {
+  const keyArg = ctx.message.text.split(' ').slice(1).join(' ').trim();
+  if (!keyArg) {
+    return ctx.reply(
+      'Usage: /key <key>\n' +
+        'Examples:\n' +
+        '/key enter\n' +
+        '/key tab\n' +
+        '/key cmd+c\n' +
+        '/key hello'
+    );
+  }
+
+  try {
+    await sendKey(keyArg);
+    await ctx.reply(`✅ Sent key: ${keyArg}`);
+  } catch (err) {
+    await ctx.reply(
+      `❌ Key failed: ${err.message}\n` +
+        'Allow node → System Events in Privacy & Security → Automation.'
+    );
+  }
+});
+
+bot.command('snapshot', async (ctx) => {
+  const arg = ctx.message.text.split(' ').slice(1).join(' ').trim().toLowerCase();
+  const mode = arg === 'main' ? 'main' : 'all';
+
+  await ctx.reply('📸 Capturing screen...');
+
+  let file;
+  try {
+    file = await captureSnapshot(mode);
+    await ctx.replyWithPhoto({ source: file });
+  } catch (err) {
+    await ctx.reply(
+      `❌ Screenshot failed: ${err.message}\n` +
+        'Grant Screen Recording to node in System Settings → Privacy & Security.'
+    );
+    return;
+  } finally {
+    if (file) await fs.unlink(file).catch(() => {});
+  }
 });
 
 bot.command('pwd', async (ctx) => {

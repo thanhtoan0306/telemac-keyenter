@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.fe.tony.telegram-bot-tray</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/fe.tony/reviewcode/my2026/june/telegram-open-terminal/tray/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TELEGRAM_BOT_PROJECT</key>
+    <string>/Users/fe.tony/reviewcode/my2026/june/telegram-open-terminal</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>HOME</key>
+    <string>/Users/fe.tony</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/fe.tony/reviewcode/my2026/june/telegram-open-terminal/logs/tray-stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/fe.tony/reviewcode/my2026/june/telegram-open-terminal/logs/tray-stderr.log</string>
+</dict>
+</plist>

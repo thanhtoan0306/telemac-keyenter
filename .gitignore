@@ -1,3 +1,5 @@
 node_modules/
 .env
 logs/
+macos-tray/TelegramBotTray
+tray/.systray2/

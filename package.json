@@ -4,13 +4,17 @@
   "description": "Telegram bot to open Terminal on your Mac",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "setup:macos": "bash scripts/setup-macos-permissions.sh",
+    "tray": "node tray/index.js",
+    "tray:install": "bash scripts/install-tray.sh"
   },
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
     "@cursor/sdk": "^1.0.17",
     "dotenv": "^17.4.2",
+    "systray2": "^2.1.4",
     "telegraf": "^4.16.3"
   }
 }
