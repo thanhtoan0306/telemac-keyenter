@@ -52,6 +52,10 @@ if (!botToken || !allowedChatId) {
 }
 
 const bot = new Telegraf(botToken);
+const { runAgentPrompt, resetAgentSession } = require('./agent-runner');
+
+const agentBusyChats = new Set();
+const AGENT_TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS) || 300000;
 
 function escapeAppleScript(str) {
   return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -369,6 +373,8 @@ bot.start((ctx) => {
       '/terminal — open Terminal\n' +
       '/run <command> — open new Terminal window and run command\n' +
       '/write <command> — type into current Terminal (quick cmds capture output)\n' +
+      '/agent <prompt> — Cursor agent reply in Telegram\n' +
+      '/agent_reset — clear agent conversation\n' +
       '/pwd — show working directory on this Mac'
   );
 });
@@ -415,6 +421,42 @@ bot.command('write', async (ctx) => {
   } catch (err) {
     await ctx.reply(`❌ Failed: ${err.message}`);
   }
+});
+
+bot.command('agent', async (ctx) => {
+  const prompt = ctx.message.text.split(' ').slice(1).join(' ').trim();
+  if (!prompt) {
+    return ctx.reply('Usage: /agent <prompt>\nExample: /agent list files in my home folder');
+  }
+
+  if (!process.env.CURSOR_API_KEY) {
+    return ctx.reply('❌ Add CURSOR_API_KEY to .env (Cursor Dashboard → Integrations)');
+  }
+
+  if (agentBusyChats.has(ctx.chat.id)) {
+    return ctx.reply('⏳ Agent is still running. Wait or use /agent_reset.');
+  }
+
+  agentBusyChats.add(ctx.chat.id);
+  await ctx.reply('🤖 Agent working...');
+
+  try {
+    const text = await withTimeout(
+      runAgentPrompt(ctx.chat.id, prompt),
+      AGENT_TIMEOUT_MS,
+      `Agent timed out after ${AGENT_TIMEOUT_MS / 1000}s`
+    );
+    await replyInChunks(ctx, text, '🤖 Agent:\n\n');
+  } catch (err) {
+    await ctx.reply(`❌ Agent failed: ${err.message}`);
+  } finally {
+    agentBusyChats.delete(ctx.chat.id);
+  }
+});
+
+bot.command('agent_reset', async (ctx) => {
+  await resetAgentSession(ctx.chat.id);
+  await ctx.reply('✅ Agent session cleared. Next /agent starts fresh.');
 });
 
 bot.command('pwd', async (ctx) => {
